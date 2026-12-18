@@ -4,6 +4,7 @@
   const $ = id => document.getElementById(id);
   const clone = x => JSON.parse(JSON.stringify(x));
   let session = null, refreshPromise = null, entries = [], selected = null, draft = null;
+  let publishTimer = null;
   let dirty = false, busy = false, advancedDirty = false, seasonIndex = -1, episodeNumber = 1;
   function status(message, kind = '') { $('status').textContent = message; $('status').className = kind; }
   function mark() { dirty = true; }
@@ -14,6 +15,7 @@
   }
   function resetSession(message) {
     session = null; entries = []; selected = null; draft = null; dirty = false;
+    clearTimeout(publishTimer); $('publishPanel').hidden=true; $('publishStatus').textContent='Signed out.';
     $('workspace').hidden = true; $('loginPanel').hidden = false; $('logout').hidden = true;
     $('catalogList').replaceChildren(); $('metadata').value = ''; $('password').value = '';
     $('editor').reset(); $('editor').hidden = true;
@@ -193,7 +195,7 @@
     const user=await request('/auth/v1/user');
     if(user?.id!==cfg.ownerId){try{await request('/auth/v1/logout?scope=local',{method:'POST'});}finally{resetSession('This account is not the configured owner.');}return;}
     $('loginPanel').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;
-    await load();status('Signed in. '+entries.length+' private catalog entries loaded. Saving does not publish.','success');
+    await load(); $('publishPanel').hidden=false; startPublishMonitor(); status('Signed in. '+entries.length+' private entries loaded. Save drafts first, then request publication.','success');
   });});
   $('logout').addEventListener('click',()=>{if(!mayLeave())return;task(async()=>{try{await request('/auth/v1/logout?scope=local',{method:'POST'});}finally{resetSession();}});});
   $('search').addEventListener('input',list);
@@ -222,6 +224,31 @@
   $('delete').addEventListener('click',()=>{if(!window.confirm('Permanently delete this entry from the private database? This cannot be undone here. The public site will not change yet.'))return;task(async()=>{const rows=await request('/rest/v1/darkhaven_catalog?id=eq.'+encodeURIComponent(selected.id)+'&revision=eq.'+selected.revision,{method:'DELETE',headers:{Prefer:'return=representation'}});if(!rows?.length)throw Error('Delete not confirmed: conflict or access denied. Reload the catalog.');entries=entries.filter(x=>x.id!==selected.id);draft=null;selected=null;dirty=false;$('editor').hidden=true;$('emptyEditor').hidden=false;list();status('Private database entry deleted. Public site unchanged.','success');});});
   function create(kind){if(!mayLeave())return;const title=window.prompt('Title for the new '+kind);if(!title?.trim())return;const id=(kind==='movie'?'m':'s')+'-user-'+crypto.randomUUID();const payload={id,title:title.trim(),original_title:title.trim(),year:'',overview:'',poster_local:'',backdrop_local:'',servers:[],downloads:[]};if(kind==='series')payload.seasons=[];else payload.group='Foreign Movies';open({id,kind,payload,revision:null});mark();}
   $('newMovie').addEventListener('click',()=>create('movie'));$('newSeries').addEventListener('click',()=>create('series'));
+  function startPublishMonitor(){clearTimeout(publishTimer);publishTimer=setTimeout(pollPublication,500);}
+  async function pollPublication(){
+    if(!session)return;
+    if(busy){publishTimer=setTimeout(pollPublication,15000);return;}
+    try{
+      const jobs=await request('/rest/v1/darkhaven_publish_jobs?select=id,status,error,commit_sha,created_at,updated_at&order=created_at.desc&limit=1');
+      const job=jobs?.[0];
+      if(!job){$('publishStatus').textContent='No publication requested yet.';}
+      else{
+        let receipt=null;
+        try{const r=await fetch('/publish-status.json?check='+Date.now(),{cache:'no-store',credentials:'omit'});if(r.ok)receipt=await r.json();}catch{}
+        if(receipt?.jobId===job.id){$('publishStatus').textContent='LIVE: this saved snapshot is now served by the public site. Later draft edits require another publication.';}
+        else if(job.status==='queued')$('publishStatus').textContent='Queued. Waiting for GitHub Actions. Usually several minutes; the schedule can be delayed. You can also run DarkHaven protected publish from the repository Actions tab.';
+        else if(job.status==='building')$('publishStatus').textContent='Building static pages. The previous public site is still available.';
+        else if(job.status==='pushed')$('publishStatus').textContent='Commit pushed; Cloudflare deployment requested. Waiting for the production site receipt. Not confirmed live yet.';
+        else $('publishStatus').textContent=job.error||'Publication failed. Check the Actions run before retrying. Do not paste secrets.';
+      }
+    }catch(error){if(session)$('publishStatus').textContent='Could not read publication status: '+error.message;}
+    finally{if(session)publishTimer=setTimeout(pollPublication,15000);}
+  }
+  $('publish').addEventListener('click',()=>{
+    if(dirty){status('Save or discard unsaved changes before publishing.','error');return;}
+    if(!window.confirm('Publish a snapshot of ALL saved catalog entries, including saved additions and deletions, to the public site?'))return;
+    task(async()=>{const id=await request('/rest/v1/rpc/darkhaven_request_publish',{method:'POST',body:'{}'});if(typeof id!=='string')throw Error('No publication ID returned. Check status before retrying.');$('publishStatus').textContent='Publication queued. Wait for the status to confirm LIVE.';startPublishMonitor();});
+  });
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
   if(!cfg?.publishableKey?.startsWith('sb_publishable_')||cfg.supabaseUrl!=='https://ojjqcjbzfwhkwmwnikpm.supabase.co'){setBusy(true);status('Public configuration is missing or invalid.','error');}
 })();
