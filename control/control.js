@@ -15,7 +15,7 @@
   }
   function resetSession(message) {
     session = null; entries = []; selected = null; draft = null; dirty = false;
-    clearTimeout(publishTimer); $('publishPanel').hidden=true; $('publishStatus').textContent='Signed out.';
+    clearTimeout(publishTimer); expectedKvVersion=null; $('publishPanel').hidden=true; $('publishStatus').textContent='Signed out.';
     $('workspace').hidden = true; $('loginPanel').hidden = false; $('logout').hidden = true;
     $('catalogList').replaceChildren(); $('metadata').value = ''; $('password').value = '';
     $('editor').reset(); $('editor').hidden = true;
@@ -224,30 +224,41 @@
   $('delete').addEventListener('click',()=>{if(!window.confirm('Permanently delete this entry from the private database? This cannot be undone here. The public site will not change yet.'))return;task(async()=>{const rows=await request('/rest/v1/darkhaven_catalog?id=eq.'+encodeURIComponent(selected.id)+'&revision=eq.'+selected.revision,{method:'DELETE',headers:{Prefer:'return=representation'}});if(!rows?.length)throw Error('Delete not confirmed: conflict or access denied. Reload the catalog.');entries=entries.filter(x=>x.id!==selected.id);draft=null;selected=null;dirty=false;$('editor').hidden=true;$('emptyEditor').hidden=false;list();status('Private database entry deleted. Public site unchanged.','success');});});
   function create(kind){if(!mayLeave())return;const title=window.prompt('Title for the new '+kind);if(!title?.trim())return;const id=(kind==='movie'?'m':'s')+'-user-'+crypto.randomUUID();const payload={id,title:title.trim(),original_title:title.trim(),year:'',overview:'',poster_local:'',backdrop_local:'',servers:[],downloads:[]};if(kind==='series')payload.seasons=[];else payload.group='Foreign Movies';open({id,kind,payload,revision:null});mark();}
   $('newMovie').addEventListener('click',()=>create('movie'));$('newSeries').addEventListener('click',()=>create('series'));
+  let expectedKvVersion=null;
   function startPublishMonitor(){clearTimeout(publishTimer);publishTimer=setTimeout(pollPublication,500);}
   async function pollPublication(){
     if(!session)return;
-    if(busy){publishTimer=setTimeout(pollPublication,15000);return;}
+    if(busy){publishTimer=setTimeout(pollPublication,5000);return;}
     try{
-      const jobs=await request('/rest/v1/darkhaven_publish_jobs?select=id,status,error,commit_sha,created_at,updated_at&order=created_at.desc&limit=1');
-      const job=jobs?.[0];
-      if(!job){$('publishStatus').textContent='No publication requested yet.';}
-      else{
-        let receipt=null;
-        try{const r=await fetch('/publish-status.json?check='+Date.now(),{cache:'no-store',credentials:'omit'});if(r.ok)receipt=await r.json();}catch{}
-        if(receipt?.jobId===job.id){$('publishStatus').textContent='LIVE: this saved snapshot is now served by the public site. Later draft edits require another publication.';}
-        else if(job.status==='queued')$('publishStatus').textContent='Queued. Waiting for GitHub Actions. Usually several minutes; the schedule can be delayed. You can also run DarkHaven protected publish from the repository Actions tab.';
-        else if(job.status==='building')$('publishStatus').textContent='Building static pages. The previous public site is still available.';
-        else if(job.status==='pushed')$('publishStatus').textContent='Commit pushed; Cloudflare deployment requested. Waiting for the production site receipt. Not confirmed live yet.';
-        else $('publishStatus').textContent=job.error||'Publication failed. Check the Actions run before retrying. Do not paste secrets.';
-      }
-    }catch(error){if(session)$('publishStatus').textContent='Could not read publication status: '+error.message;}
-    finally{if(session)publishTimer=setTimeout(pollPublication,15000);}
+      const state=await request('/rest/v1/rpc/darkhaven_kv_publish_status',{method:'POST',body:'{}'});
+      const expected=expectedKvVersion||state?.version;
+      let current=null;try{const r=await fetch('/catalog.json?check='+Date.now(),{cache:'no-store',credentials:'omit'});if(r.ok)current=await r.json();}catch{}
+      if(state?.busy)$('publishStatus').textContent='Preparing publication. The previous published catalog remains available.';
+      else if(state?.error)$('publishStatus').textContent=state.error;
+      else if(expected&&current?.version===expected)$('publishStatus').textContent='LIVE at this network location: this catalog version is being served by the public site. Other locations may still see the older version temporarily.';
+      else if(expected)$('publishStatus').textContent='Written to KV. Waiting for this location to read the new version. KV propagation can take 60 seconds or more; do not repeatedly republish.';
+      else if(state?.error)$('publishStatus').textContent=state.error;
+      else $('publishStatus').textContent='No KV version published yet. Save your edits, then Publish saved catalog.';
+    }catch(error){if(session)$('publishStatus').textContent='Could not check publication: '+error.message;}
+    finally{if(session)publishTimer=setTimeout(pollPublication,5000);}
   }
   $('publish').addEventListener('click',()=>{
     if(dirty){status('Save or discard unsaved changes before publishing.','error');return;}
-    if(!window.confirm('Publish a snapshot of ALL saved catalog entries, including saved additions and deletions, to the public site?'))return;
-    task(async()=>{const id=await request('/rest/v1/rpc/darkhaven_request_publish',{method:'POST',body:'{}'});if(typeof id!=='string')throw Error('No publication ID returned. Check status before retrying.');$('publishStatus').textContent='Publication queued. Wait for the status to confirm LIVE.';startPublishMonitor();});
+    if(!window.confirm('Publish ALL saved catalog entries to Cloudflare KV? Saved additions and deletions affect the public site.'))return;
+    task(async()=>{
+      if(!session)throw Error('Sign in first.');if(Date.now()>=session.expiresAt-60000)await refresh();
+      $('publishStatus').textContent='Publishing to Cloudflare KV now, without a GitHub build.';
+      const r=await fetch('/api/kv-publish',{method:'POST',headers:{Authorization:'Bearer '+session.access_token},cache:'no-store',credentials:'omit'});
+      const body=await r.json().catch(()=>({}));
+      if(!r.ok){if(r.status===401)resetSession('Sign in again.');throw Error(body.error||'KV publication failed. Check status before retrying.');}
+      if(!body.stored||!body.version)throw Error('Write was not confirmed. Check status before retrying.');
+      expectedKvVersion=body.version;$('publishStatus').textContent=body.message;startPublishMonitor();
+    });
+  });
+  $('restorePublished').addEventListener('click',()=>{
+    if(dirty){status('Save or discard unsaved changes first.','error');return;}
+    if(!window.confirm('Restore the previous KV publication? This changes the PUBLIC site, not the private drafts. Publishing drafts later can overwrite this restoration.'))return;
+    task(async()=>{if(!session)throw Error('Sign in first.');if(Date.now()>=session.expiresAt-60000)await refresh();const r=await fetch('/api/kv-publish',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:JSON.stringify({restore:true}),cache:'no-store',credentials:'omit'});const result=await r.json().catch(()=>({}));if(!r.ok)throw Error(result.error||'Restore failed; check publication status.');if(!result.stored||!result.version)throw Error('Restore write was not confirmed.');expectedKvVersion=result.version;$('publishStatus').textContent='Previous publication written back to KV. Private drafts were not changed.';startPublishMonitor();});
   });
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
   if(!cfg?.publishableKey?.startsWith('sb_publishable_')||cfg.supabaseUrl!=='https://ojjqcjbzfwhkwmwnikpm.supabase.co'){setBusy(true);status('Public configuration is missing or invalid.','error');}

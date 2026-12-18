@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "include": [
+    "/",
+    "/index.html",
+    "/movies/*",
+    "/series/*",
+    "/catalog.json",
+    "/library.json",
+    "/sitemap.xml",
+    "/robots.txt",
+    "/assets/routes.json",
+    "/publish-status.json",
+    "/api/kv-publish"
+  ],
+  "exclude": []
+}
