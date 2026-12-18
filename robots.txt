@@ -1,3 +1,0 @@
-User-agent: *
-Allow: /
-# Add a Sitemap line only after the actual HTTPS site origin is configured.
