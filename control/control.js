@@ -5,7 +5,7 @@
   const clone = x => JSON.parse(JSON.stringify(x));
   let session = null, refreshPromise = null, entries = [], selected = null, draft = null;
   let publishTimer = null;
-  let dirty = false, busy = false, advancedDirty = false, seasonIndex = -1, episodeNumber = 1;
+  let dirty = false, busy = false, advancedDirty = false, seasonIndex = -1, episodeNumber = 1, trashView = false;
   function status(message, kind = '') { $('status').textContent = message; $('status').className = kind; }
   function mark() { dirty = true; }
   function setBusy(value) {
@@ -14,7 +14,7 @@
     document.querySelectorAll('button,input,select,textarea').forEach(el => { el.disabled = value; });
   }
   function resetSession(message) {
-    session = null; entries = []; selected = null; draft = null; dirty = false;
+    session = null; entries = []; selected = null; draft = null; dirty = false; trashView = false;
     clearTimeout(publishTimer); expectedKvVersion=null; $('publishPanel').hidden=true; $('publishStatus').textContent='Signed out.';
     $('workspace').hidden = true; $('loginPanel').hidden = false; $('logout').hidden = true;
     $('catalogList').replaceChildren(); $('metadata').value = ''; $('password').value = '';
@@ -64,21 +64,25 @@
   function mayLeave() { return !dirty || window.confirm('Discard unsaved changes?'); }
   function list() {
     const q = $('search').value.trim().toLowerCase();
-    const matches = entries.filter(row => [row.payload.title,row.payload.original_title,row.payload.year,row.id].join(' ').toLowerCase().includes(q));
-    $('count').textContent = matches.length + ' of ' + entries.length + ' entries';
+    const visible = entries.filter(row => trashView ? row.deleted_at != null : row.deleted_at == null);
+    const matches = visible.filter(row => [row.payload.title,row.payload.original_title,row.payload.year,row.id].join(' ').toLowerCase().includes(q));
+    const trashCount = entries.filter(row=>row.deleted_at!=null).length;
+    $('trashToggle').textContent = trashView ? 'Back to catalog' : 'Trash ('+trashCount+')';
+    $('count').textContent = matches.length + ' of ' + visible.length + (trashView ? ' in Trash' : ' active entries');
     $('catalogList').replaceChildren();
     for (const row of matches) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'catalog-item' + (selected?.id === row.id ? ' selected' : '');
       const name = document.createElement('span'); name.textContent = row.payload.title;
       const meta = document.createElement('small'); meta.textContent = (row.payload.year || 'Undated') + ' · ' + row.kind;
-      button.append(name,meta); button.addEventListener('click', () => { if (!busy && mayLeave()) open(row); });
+      if(trashView)meta.textContent+=' · Click to restore';
+      button.append(name,meta); button.addEventListener('click', () => { if (!busy && mayLeave()) {if(trashView)restoreEntry(row);else open(row);} });
       $('catalogList').append(button);
     }
   }
   async function load() {
     const rows = [];
     for (let offset = 0; ; offset += 500) {
-      const page = await request('/rest/v1/darkhaven_catalog?select=id,kind,payload,revision,updated_at&order=id.asc&limit=500&offset='+offset);
+      const page = await request('/rest/v1/darkhaven_catalog?select=id,kind,payload,revision,updated_at,deleted_at&order=id.asc&limit=500&offset='+offset);
       if (!Array.isArray(page)) throw Error('Unexpected catalog response.');
       rows.push(...page);
       if (page.length < 500) break;
@@ -221,8 +225,16 @@
     entries=entries.filter(x=>x.id!==saved.id);entries.push(saved);open(saved);dirty=false;status('Saved in Supabase as a private draft. Public site NOT changed.','success');
   });});
   $('discard').addEventListener('click',()=>{if(mayLeave())open(selected);});
-  $('delete').addEventListener('click',()=>{if(!window.confirm('Permanently delete this entry from the private database? This cannot be undone here. The public site will not change yet.'))return;task(async()=>{const rows=await request('/rest/v1/darkhaven_catalog?id=eq.'+encodeURIComponent(selected.id)+'&revision=eq.'+selected.revision,{method:'DELETE',headers:{Prefer:'return=representation'}});if(!rows?.length)throw Error('Delete not confirmed: conflict or access denied. Reload the catalog.');entries=entries.filter(x=>x.id!==selected.id);draft=null;selected=null;dirty=false;$('editor').hidden=true;$('emptyEditor').hidden=false;list();status('Private database entry deleted. Public site unchanged.','success');});});
-  function create(kind){if(!mayLeave())return;const title=window.prompt('Title for the new '+kind);if(!title?.trim())return;const id=(kind==='movie'?'m':'s')+'-user-'+crypto.randomUUID();const payload={id,title:title.trim(),original_title:title.trim(),year:'',overview:'',poster_local:'',backdrop_local:'',servers:[],downloads:[]};if(kind==='series')payload.seasons=[];else payload.group='Foreign Movies';open({id,kind,payload,revision:null});mark();}
+  $('delete').addEventListener('click',()=>{
+    if(!selected?.revision||!window.confirm('Move this saved entry to Trash? The saved entry, artwork paths and sources are kept. The public site stays unchanged until you publish. Unsaved edits to this entry are not included.'))return;
+    task(async()=>{const rows=await request('/rest/v1/darkhaven_catalog?id=eq.'+encodeURIComponent(selected.id)+'&revision=eq.'+selected.revision+'&deleted_at=is.null',{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({deleted_at:new Date().toISOString()})});if(!rows?.length)throw Error('Move not confirmed: conflict or access denied. Reload the catalog.');entries=entries.map(x=>x.id===rows[0].id?rows[0]:x);draft=null;selected=null;dirty=false;$('editor').hidden=true;$('emptyEditor').hidden=false;list();status('Moved to Trash. Saved data kept; public site unchanged. Restore it from Trash if needed.','success');});
+  });
+  function restoreEntry(row){
+    if(!window.confirm('Restore "'+row.payload.title+'" from Trash? Saved metadata, sources and the same catalog ID are kept. This does not publish.'))return;
+    task(async()=>{const rows=await request('/rest/v1/darkhaven_catalog?id=eq.'+encodeURIComponent(row.id)+'&revision=eq.'+row.revision+'&deleted_at=not.is.null',{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({deleted_at:null})});if(!rows?.length)throw Error('Restore not confirmed: conflict or access denied. Reload the catalog.');entries=entries.map(x=>x.id===rows[0].id?rows[0]:x);list();status('Restored to private catalog. Public site unchanged until you publish.','success');});
+  }
+  $('trashToggle').addEventListener('click',()=>{if(busy||!mayLeave())return;trashView=!trashView;selected=null;draft=null;dirty=false;$('search').value='';$('editor').hidden=true;$('emptyEditor').hidden=false;list();});
+  function create(kind){if(!mayLeave())return;const title=window.prompt('Title for the new '+kind);if(!title?.trim())return;trashView=false;const id=(kind==='movie'?'m':'s')+'-user-'+crypto.randomUUID();const payload={id,title:title.trim(),original_title:title.trim(),year:'',overview:'',poster_local:'',backdrop_local:'',servers:[],downloads:[]};if(kind==='series')payload.seasons=[];else payload.group='Foreign Movies';open({id,kind,payload,revision:null});mark();}
   $('newMovie').addEventListener('click',()=>create('movie'));$('newSeries').addEventListener('click',()=>create('series'));
   let expectedKvVersion=null;
   function startPublishMonitor(){clearTimeout(publishTimer);publishTimer=setTimeout(pollPublication,500);}
@@ -244,7 +256,7 @@
   }
   $('publish').addEventListener('click',()=>{
     if(dirty){status('Save or discard unsaved changes before publishing.','error');return;}
-    if(!window.confirm('Publish ALL saved catalog entries to Cloudflare KV? Saved additions and deletions affect the public site.'))return;
+    if(!window.confirm('Publish all ACTIVE saved entries, excluding Trash, to Cloudflare KV? This changes the public catalog.'))return;
     task(async()=>{
       if(!session)throw Error('Sign in first.');if(Date.now()>=session.expiresAt-60000)await refresh();
       $('publishStatus').textContent='Publishing to Cloudflare KV now, without a GitHub build.';
