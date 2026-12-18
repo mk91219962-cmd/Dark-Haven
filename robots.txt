@@ -1,3 +1,4 @@
 User-agent: *
 Allow: /
+Disallow: /control/
 Sitemap: https://dark-haven-f7r.pages.dev/sitemap.xml
